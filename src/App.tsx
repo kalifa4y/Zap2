@@ -1,12 +1,24 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   Cpu,
+  Download,
+  FileArchive,
   FileVideo,
   FolderOpen,
   HardDrive,
   Loader2,
+  Lock,
   Minus,
   Plus,
   RotateCcw,
@@ -16,7 +28,23 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { CutReason, HealthStatus, SplitJob, VideoMetadata } from './types.ts';
+import {
+  downloadAllClipsAsZip,
+  downloadSingleClip,
+  probeBrowserVideo,
+  revokeClipUrls,
+  runBrowserSplit,
+  saveClipsToDirectory,
+} from './engine/browserEngine.ts';
+import type {
+  BrowserCutMode,
+  CutReason,
+  GeneratedClip,
+  HealthStatus,
+  RuntimeMode,
+  SplitJob,
+  VideoMetadata,
+} from './types.ts';
 import { formatBytes, formatDuration, formatMinutesLabel } from './utils/format.ts';
 
 const PRESET_MINUTES = [1, 2, 3, 5, 10] as const;
@@ -38,16 +66,21 @@ function encoderLabel(encoder: SplitJob['encoder']): string {
   if (encoder === 'h264_nvenc') return 'NVENC GPU';
   if (encoder === 'libx264') return 'CPU x264';
   if (encoder === 'copy') return 'Copie directe';
+  if (encoder === 'wasm-copy') return 'WASM Rapide';
+  if (encoder === 'wasm-x264') return 'WASM x264';
   return 'Initialisation';
 }
 
 export default function App() {
+  const [mode, setMode] = useState<RuntimeMode>('detecting');
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [video, setVideo] = useState<VideoMetadata | null>(null);
+  const [browserFile, setBrowserFile] = useState<File | null>(null);
   const [outputDir, setOutputDir] = useState<string>('');
   const [targetMinutes, setTargetMinutes] = useState<number>(2);
   const [clipPrefix, setClipPrefix] = useState<string>('Clip');
   const [autoTitle, setAutoTitle] = useState<boolean>(false);
+  const [browserCutMode, setBrowserCutMode] = useState<BrowserCutMode>('fast');
   const [manualPath, setManualPath] = useState<string>('');
   const [isPickingFile, setIsPickingFile] = useState<boolean>(false);
   const [isPickingFolder, setIsPickingFolder] = useState<boolean>(false);
@@ -55,11 +88,19 @@ export default function App() {
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isProbing, setIsProbing] = useState<boolean>(false);
   const [isStarting, setIsStarting] = useState<boolean>(false);
+  const [isZipping, setIsZipping] = useState<boolean>(false);
+  const [savedDirCount, setSavedDirCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [job, setJob] = useState<SplitJob | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const browserAbortRef = useRef<AbortController | null>(null);
+  const browserFileInputRef = useRef<HTMLInputElement | null>(null);
+  const clipsForCleanupRef = useRef<GeneratedClip[]>([]);
+
+  const supportsDirectoryPicker =
+    typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 
   function stopJobTracking() {
     eventSourceRef.current?.close();
@@ -68,19 +109,40 @@ export default function App() {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    browserAbortRef.current?.abort();
+    browserAbortRef.current = null;
   }
 
   useEffect(() => {
+    clipsForCleanupRef.current = job?.clips ?? [];
+  }, [job?.clips]);
+
+  useEffect(() => {
     let active = true;
-    fetch('/api/health')
-      .then((res) => res.json())
-      .then((data: HealthStatus) => {
-        if (active) setHealth(data);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1500);
+
+    fetch('/api/health', { signal: controller.signal })
+      .then(async (res) => {
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error('Not local API');
+        }
+        const data = (await res.json()) as HealthStatus;
+        if (active && data?.ok === true && data?.ffmpeg === true) {
+          setHealth(data);
+          setMode('local');
+        } else if (active) {
+          setMode('browser');
+        }
       })
       .catch(() => {
         if (active) {
-          setHealth({ ok: false, ffmpeg: false, nvenc: false });
+          setMode('browser');
         }
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
       });
 
     const preventDrop = (e: globalThis.DragEvent) => {
@@ -91,9 +153,12 @@ export default function App() {
 
     return () => {
       active = false;
+      controller.abort();
+      window.clearTimeout(timer);
       window.removeEventListener('dragover', preventDrop);
       window.removeEventListener('drop', preventDrop);
       stopJobTracking();
+      revokeClipUrls(clipsForCleanupRef.current);
     };
   }, []);
 
@@ -119,17 +184,49 @@ export default function App() {
     return job.clips.reduce((acc, clip) => acc + clip.duration, 0);
   }, [job]);
 
-  function applySelectedVideo(nextVideo: VideoMetadata) {
+  function applySelectedVideo(nextVideo: VideoMetadata, nextFile: File | null = null) {
+    revokeClipUrls(clipsForCleanupRef.current);
     setVideo(nextVideo);
+    setBrowserFile(nextFile);
     setOutputDir(nextVideo.defaultOutputDir);
     setClipPrefix(nextVideo.suggestedPrefix || 'Clip');
     setManualPath(nextVideo.filePath);
+    setSavedDirCount(null);
     setJob(null);
     setError(null);
   }
 
+  async function handleBrowserFileSelected(file: File) {
+    if (isUploading || isRunning) return;
+    setError(null);
+    setIsUploading(true);
+    try {
+      const meta = await probeBrowserVideo(file);
+      applySelectedVideo(meta, file);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Impossible de lire cette vidéo.',
+      );
+    } finally {
+      setIsUploading(false);
+    }
+  }
+
+  function handleBrowserInputChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) {
+      void handleBrowserFileSelected(file);
+    }
+  }
+
   async function handlePickFile() {
-    if (isPickingFile || isRunning) return;
+    if (isPickingFile || isUploading || isRunning) return;
+    if (mode === 'browser') {
+      browserFileInputRef.current?.click();
+      return;
+    }
+
     setError(null);
     setIsPickingFile(true);
     try {
@@ -164,6 +261,11 @@ export default function App() {
 
   async function handleDroppedFile(file: File) {
     if (isUploading || isRunning || isPickingFile) return;
+    if (mode === 'browser') {
+      await handleBrowserFileSelected(file);
+      return;
+    }
+
     setError(null);
     setIsUploading(true);
     try {
@@ -326,7 +428,6 @@ export default function App() {
       void pollJobOnce(jobId);
     };
 
-    // Fallback polling guarantees terminal state is never missed even if SSE drops.
     pollTimerRef.current = window.setInterval(() => {
       void pollJobOnce(jobId);
     }, 1000);
@@ -335,6 +436,38 @@ export default function App() {
   async function handleStartSplit() {
     if (!video || isStarting || isRunning) return;
     setError(null);
+    setSavedDirCount(null);
+
+    if (mode === 'browser') {
+      if (!browserFile) {
+        setError('Veuillez sélectionner une vidéo.');
+        return;
+      }
+      revokeClipUrls(clipsForCleanupRef.current);
+      const controller = new AbortController();
+      browserAbortRef.current = controller;
+
+      const finalJob = await runBrowserSplit({
+        file: browserFile,
+        video,
+        targetMinutes,
+        clipPrefix,
+        cutMode: browserCutMode,
+        signal: controller.signal,
+        onUpdate: (snapshot) => {
+          setJob(snapshot);
+        },
+      });
+
+      if (browserAbortRef.current === controller) {
+        browserAbortRef.current = null;
+      }
+      if (finalJob.status === 'error' && finalJob.error) {
+        setError(finalJob.error);
+      }
+      return;
+    }
+
     setIsStarting(true);
     try {
       const res = await fetch('/api/split', {
@@ -366,6 +499,10 @@ export default function App() {
 
   async function handleCancel() {
     if (!job || !isRunning) return;
+    if (mode === 'browser') {
+      browserAbortRef.current?.abort();
+      return;
+    }
     try {
       await fetch(`/api/jobs/${job.id}/cancel`, { method: 'POST' });
     } catch {
@@ -390,18 +527,64 @@ export default function App() {
     }
   }
 
+  async function handleDownloadZip() {
+    if (!job || job.clips.length === 0 || isZipping) return;
+    setError(null);
+    setIsZipping(true);
+    try {
+      await downloadAllClipsAsZip(job.clips, clipPrefix || video?.suggestedPrefix || 'Zap2');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de créer l’archive ZIP.',
+      );
+    } finally {
+      setIsZipping(false);
+    }
+  }
+
+  async function handleSaveToDirectory() {
+    if (!job || job.clips.length === 0) return;
+    setError(null);
+    try {
+      const count = await saveClipsToDirectory(job.clips);
+      setSavedDirCount(count);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'enregistrer dans ce dossier.",
+      );
+    }
+  }
+
   function handleResetForNewVideo() {
     stopJobTracking();
+    revokeClipUrls(clipsForCleanupRef.current);
     setVideo(null);
+    setBrowserFile(null);
     setOutputDir('');
     setClipPrefix('Clip');
     setManualPath('');
+    setSavedDirCount(null);
     setJob(null);
     setError(null);
   }
 
   return (
     <div className="min-h-screen bg-[#000000] text-[#f0fdf4] selection:bg-[#08EB08] selection:text-[#000000]">
+      <input
+        ref={browserFileInputRef}
+        type="file"
+        accept="video/*"
+        onChange={handleBrowserInputChange}
+        className="hidden"
+      />
+
       <div className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-8 sm:px-6 sm:py-12">
         {/* En-tête compact */}
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1e2621] pb-5">
@@ -420,18 +603,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 text-xs">
-            {health === null ? (
+            {mode === 'detecting' ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1e2621] bg-[#0d120f] px-3 py-1 text-[#8c9e91]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Vérification FFmpeg
+                Vérification…
               </span>
-            ) : health.ffmpeg ? (
+            ) : mode === 'local' ? (
               <>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1e2621] bg-[#0d120f] px-3 py-1 text-[#f0fdf4]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#08EB08]" />
-                  FFmpeg prêt
+                  FFmpeg local
                 </span>
-                {health.nvenc && (
+                {health?.nvenc && (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1e2621] bg-[#0d120f] px-3 py-1 text-[#8c9e91]">
                     <Cpu className="h-3.5 w-3.5 text-[#08EB08]" />
                     GPU NVENC
@@ -439,10 +622,16 @@ export default function App() {
                 )}
               </>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-red-500/40 bg-red-950/30 px-3 py-1 text-red-300">
-                <AlertCircle className="h-3.5 w-3.5" />
-                FFmpeg introuvable
-              </span>
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1e2621] bg-[#0d120f] px-3 py-1 text-[#f0fdf4]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#08EB08]" />
+                  FFmpeg navigateur
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1e2621] bg-[#0d120f] px-3 py-1 text-[#8c9e91]">
+                  <Lock className="h-3.5 w-3.5 text-[#08EB08]" />
+                  100 % privé
+                </span>
+              </>
             )}
           </div>
         </header>
@@ -483,7 +672,7 @@ export default function App() {
             </h2>
             {video && !isRunning && (
               <div className="flex items-center gap-3">
-                {isPickingFile && (
+                {mode === 'local' && isPickingFile && (
                   <button
                     type="button"
                     onClick={handleCancelDialog}
@@ -496,7 +685,7 @@ export default function App() {
                   type="button"
                   onClick={handlePickFile}
                   disabled={isPickingFile || isUploading}
-                  className="text-xs font-medium text-[#08EB08] transition-colors hover:text-[#06c406] disabled:opacity-50"
+                  className="cursor-pointer text-xs font-medium text-[#08EB08] transition-colors hover:text-[#06c406] disabled:opacity-50"
                 >
                   {isPickingFile ? 'Ouverture…' : 'Changer de vidéo'}
                 </button>
@@ -509,7 +698,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handlePickFile}
-                disabled={isPickingFile || isUploading || health?.ffmpeg === false}
+                disabled={isPickingFile || isUploading || mode === 'detecting'}
                 className={`flex w-full cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-6 py-10 text-center transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#08EB08] disabled:cursor-not-allowed disabled:opacity-50 ${
                   isDragging
                     ? 'border-[#08EB08] bg-[#101712]'
@@ -526,18 +715,20 @@ export default function App() {
                 <div>
                   <span className="font-heading block text-base font-semibold text-[#f0fdf4]">
                     {isUploading
-                      ? 'Chargement de la vidéo…'
+                      ? 'Analyse de la vidéo…'
                       : isPickingFile
                         ? 'Sélection dans Windows…'
                         : 'Choisir une vidéo ou glisser-déposer ici'}
                   </span>
                   <span className="mt-1 block text-xs text-[#8c9e91]">
-                    MP4, MKV, MOV, AVI, WEBM · Lecture directe sur disque sans copie
+                    {mode === 'browser'
+                      ? 'MP4, MOV, MKV, WEBM · Traitement 100 % sur votre appareil, sans upload'
+                      : 'MP4, MKV, MOV, AVI, WEBM · Lecture directe sur disque sans copie'}
                   </span>
                 </div>
               </button>
 
-              {isPickingFile && (
+              {mode === 'local' && isPickingFile && (
                 <div className="flex justify-center">
                   <button
                     type="button"
@@ -549,27 +740,29 @@ export default function App() {
                 </div>
               )}
 
-              <form
-                onSubmit={handleProbeManualPath}
-                className="flex flex-col gap-2 sm:flex-row"
-              >
-                <input
-                  type="text"
-                  value={manualPath}
-                  onChange={(e) => setManualPath(e.target.value)}
-                  placeholder="Ou collez le chemin complet (ex. C:\Videos\cours.mp4)"
-                  aria-label="Chemin complet de la vidéo"
-                  className="flex-1 rounded-lg border border-[#1e2621] bg-[#000000] px-3.5 py-2 text-sm text-[#f0fdf4] placeholder-[#526357] focus:border-[#08EB08] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={!manualPath.trim() || isProbing}
-                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-[#1e2621] bg-[#121a14] px-4 py-2 text-sm font-medium text-[#f0fdf4] transition-colors hover:border-[#08EB08]/50 hover:text-[#08EB08] disabled:cursor-not-allowed disabled:opacity-50"
+              {mode === 'local' && (
+                <form
+                  onSubmit={handleProbeManualPath}
+                  className="flex flex-col gap-2 sm:flex-row"
                 >
-                  {isProbing && <Loader2 className="h-4 w-4 animate-spin" />}
-                  Charger
-                </button>
-              </form>
+                  <input
+                    type="text"
+                    value={manualPath}
+                    onChange={(e) => setManualPath(e.target.value)}
+                    placeholder="Ou collez le chemin complet (ex. C:\Videos\cours.mp4)"
+                    aria-label="Chemin complet de la vidéo"
+                    className="flex-1 rounded-lg border border-[#1e2621] bg-[#000000] px-3.5 py-2 text-sm text-[#f0fdf4] placeholder-[#526357] focus:border-[#08EB08] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!manualPath.trim() || isProbing}
+                    className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-[#1e2621] bg-[#121a14] px-4 py-2 text-sm font-medium text-[#f0fdf4] transition-colors hover:border-[#08EB08]/50 hover:text-[#08EB08] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isProbing && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Charger
+                  </button>
+                </form>
+              )}
             </div>
           ) : (
             <div className="mt-4 flex flex-col gap-3 rounded-lg border border-[#162019] bg-[#121a14] p-4">
@@ -579,7 +772,9 @@ export default function App() {
                     {video.fileName}
                   </p>
                   <p className="mt-0.5 truncate text-xs text-[#526357]">
-                    {video.filePath}
+                    {mode === 'browser'
+                      ? 'Fichier monté localement dans le navigateur (zéro upload)'
+                      : video.filePath}
                   </p>
                 </div>
                 <span className="shrink-0 rounded-md border border-[#1e2621] bg-[#0d120f] px-2.5 py-1 font-heading text-sm font-semibold text-[#08EB08] tabular-nums">
@@ -594,14 +789,17 @@ export default function App() {
                 </span>
                 {video.width > 0 && video.height > 0 && (
                   <span className="tabular-nums">
-                    {video.width} × {video.height} ({video.videoCodec})
+                    {video.width} × {video.height}
+                    {mode === 'local' ? ` (${video.videoCodec})` : ''}
                   </span>
                 )}
                 <span className="inline-flex items-center gap-1.5">
                   {video.hasAudio ? (
                     <>
                       <Volume2 className="h-3.5 w-3.5 text-[#08EB08]" />
-                      Audio détecté ({video.audioCodec ?? 'ok'})
+                      {mode === 'local'
+                        ? `Audio détecté (${video.audioCodec ?? 'ok'})`
+                        : 'Audio détecté'}
                     </>
                   ) : (
                     <>
@@ -615,7 +813,7 @@ export default function App() {
           )}
         </section>
 
-        {/* Section 2 : Durée par clip & dossier */}
+        {/* Section 2 : Durée par clip & nommage */}
         <section className="rounded-xl border border-[#1e2621] bg-[#0d120f] p-5 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-heading text-base font-semibold text-[#f0fdf4]">
@@ -728,29 +926,58 @@ export default function App() {
                 />
               </div>
 
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#f0fdf4] select-none">
-                <input
-                  type="checkbox"
-                  checked={autoTitle}
-                  disabled={isRunning || (video !== null && !video.hasAudio)}
-                  onChange={(e) => setAutoTitle(e.target.checked)}
-                  className="h-4 w-4 cursor-pointer rounded border border-[#1e2621] bg-[#000000] accent-[#08EB08] disabled:cursor-not-allowed disabled:opacity-40"
-                />
-                <span>Titre auto depuis la voix (Whisper local)</span>
-              </label>
+              {mode === 'local' ? (
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#f0fdf4] select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoTitle}
+                    disabled={isRunning || (video !== null && !video.hasAudio)}
+                    onChange={(e) => setAutoTitle(e.target.checked)}
+                    className="h-4 w-4 cursor-pointer rounded border border-[#1e2621] bg-[#000000] accent-[#08EB08] disabled:cursor-not-allowed disabled:opacity-40"
+                  />
+                  <span>Titre auto depuis la voix (Whisper local)</span>
+                </label>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => setBrowserCutMode('fast')}
+                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      browserCutMode === 'fast'
+                        ? 'border-[#08EB08] bg-[#08EB08]/15 text-[#08EB08]'
+                        : 'border-[#1e2621] bg-[#121a14] text-[#8c9e91] hover:text-[#f0fdf4]'
+                    }`}
+                  >
+                    Rapide (sans perte)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => setBrowserCutMode('exact')}
+                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      browserCutMode === 'exact'
+                        ? 'border-[#08EB08] bg-[#08EB08]/15 text-[#08EB08]'
+                        : 'border-[#1e2621] bg-[#121a14] text-[#8c9e91] hover:text-[#f0fdf4]'
+                    }`}
+                  >
+                    Précis (frame exacte)
+                  </button>
+                </div>
+              )}
             </div>
 
             <p className="text-xs text-[#8c9e91]">
               Aperçu :{' '}
               <span className="font-heading font-medium text-[#f0fdf4]">
-                {autoTitle && (!video || video.hasAudio)
+                {mode === 'local' && autoTitle && (!video || video.hasAudio)
                   ? '01 - Titre parlé du clip.mp4'
                   : `01 - ${clipPrefix.trim() || 'Clip'}.mp4`}
               </span>
             </p>
           </div>
 
-          {video && (
+          {mode === 'local' && video && (
             <div className="mt-4 flex flex-col justify-between gap-2 border-t border-[#1e2621] pt-4 sm:flex-row sm:items-center">
               <div className="min-w-0">
                 <span className="block text-xs text-[#8c9e91]">
@@ -778,7 +1005,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleStartSplit}
-            disabled={!video || isStarting || health?.ffmpeg === false}
+            disabled={!video || isStarting || mode === 'detecting'}
             className="flex w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl bg-[#08EB08] px-6 py-4 font-heading text-base font-bold text-[#000000] shadow-[0_0_24px_rgba(8,235,8,0.18)] transition-all duration-150 hover:bg-[#06c406] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#08EB08] focus-visible:ring-offset-2 focus-visible:ring-offset-[#000000] disabled:cursor-not-allowed disabled:bg-[#121a14] disabled:text-[#526357] disabled:shadow-none"
           >
             {isStarting ? (
@@ -801,7 +1028,7 @@ export default function App() {
                     {job.message}
                   </p>
                   <p className="text-xs text-[#8c9e91]">
-                    Encodeur : {encoderLabel(job.encoder)}
+                    Moteur : {encoderLabel(job.encoder)}
                     {job.plannedSegments.length > 0 &&
                       ` · ${job.plannedSegments.length} clips planifiés`}
                   </p>
@@ -865,14 +1092,52 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleOpenFolder(job.outputDir)}
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-[#08EB08] px-4 py-2 font-heading text-sm font-bold text-[#000000] transition-colors hover:bg-[#06c406]"
-                >
-                  <FolderOpen className="h-4 w-4" />
-                  Ouvrir le dossier
-                </button>
+                {mode === 'local' ? (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenFolder(job.outputDir)}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-[#08EB08] px-4 py-2 font-heading text-sm font-bold text-[#000000] transition-colors hover:bg-[#06c406]"
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                    Ouvrir le dossier
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleDownloadZip}
+                      disabled={isZipping}
+                      className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-[#08EB08] px-4 py-2 font-heading text-sm font-bold text-[#000000] transition-colors hover:bg-[#06c406] disabled:opacity-60"
+                    >
+                      {isZipping ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <FileArchive className="h-4 w-4" />
+                      )}
+                      {isZipping ? 'Préparation…' : 'Tout télécharger (.zip)'}
+                    </button>
+                    {supportsDirectoryPicker && (
+                      <button
+                        type="button"
+                        onClick={handleSaveToDirectory}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1e2621] bg-[#121a14] px-3.5 py-2 text-xs font-medium text-[#f0fdf4] transition-colors hover:border-[#08EB08]/50 hover:text-[#08EB08]"
+                      >
+                        {savedDirCount !== null ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[#08EB08]" />
+                            {savedDirCount} enregistrés
+                          </>
+                        ) : (
+                          <>
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            Enregistrer dans un dossier
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </>
+                )}
+
                 <button
                   type="button"
                   onClick={handleResetForNewVideo}
@@ -910,6 +1175,16 @@ export default function App() {
                       {formatDuration(clip.duration)}
                     </span>
                     <span>{formatBytes(clip.sizeBytes)}</span>
+                    {mode === 'browser' && clip.downloadUrl && (
+                      <button
+                        type="button"
+                        onClick={() => downloadSingleClip(clip)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#1e2621] bg-[#121a14] px-2.5 py-1 font-medium text-[#f0fdf4] transition-colors hover:border-[#08EB08]/50 hover:text-[#08EB08]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Télécharger
+                      </button>
+                    )}
                   </div>
                 </li>
               ))}

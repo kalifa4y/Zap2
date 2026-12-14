@@ -1,5 +1,9 @@
 export type CutReason = 'silence' | 'relaxed-silence' | 'fallback-target' | 'end';
 
+export type RuntimeMode = 'detecting' | 'local' | 'browser';
+
+export type BrowserCutMode = 'fast' | 'exact';
+
 export interface VideoMetadata {
   filePath: string;
   fileName: string;
@@ -34,6 +38,8 @@ export interface GeneratedClip {
   duration: number;
   plannedDuration: number;
   cutReason: CutReason;
+  blob?: Blob;
+  downloadUrl?: string;
 }
 
 export type JobStatus =
@@ -45,12 +51,19 @@ export type JobStatus =
   | 'cancelled'
   | 'error';
 
+export type EncoderKind =
+  | 'h264_nvenc'
+  | 'libx264'
+  | 'copy'
+  | 'wasm-copy'
+  | 'wasm-x264';
+
 export interface SplitJob {
   id: string;
   status: JobStatus;
   progress: number;
   message: string;
-  encoder: 'h264_nvenc' | 'libx264' | 'copy' | null;
+  encoder: EncoderKind | null;
   outputDir: string;
   video: VideoMetadata;
   plannedSegments: CutSegment[];
