@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+:root {
+  --ows-bg: #000000;
+  --ows-surface-1: #0d120f;
+  --ows-surface-2: #101712;
+  --ows-surface-card: #121a14;
+  --ows-border: #1e2621;
+  --ows-border-subtle: #162019;
+  --ows-accent: #08eb08;
+  --ows-accent-hover: #06c406;
+  --ows-accent-glow: rgba(8, 235, 8, 0.15);
+  --ows-text-main: #f0fdf4;
+  --ows-text-muted: #8c9e91;
+  --ows-text-subtle: #526357;
+  --font-heading: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --font-body: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+}
+
+html,
+body {
+  background-color: var(--ows-bg);
+  color: var(--ows-text-main);
+  font-family: var(--font-body);
+  min-height: 100vh;
+}
+
+h1,
+h2,
+h3,
+.font-heading {
+  font-family: var(--font-heading);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+input[type='number']::-webkit-inner-spin-button,
+input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type='number'] {
+  -moz-appearance: textfield;
+}
